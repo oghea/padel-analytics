@@ -8,3 +8,4 @@ supervision
 ultralytics
 streamlit
 parse
+moviepy

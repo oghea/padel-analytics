@@ -296,9 +296,7 @@ class PlayerKeypointsTracker(Tracker):
 
             players_keypoints = [] 
 
-            players_keypoints_detection = result.keypoints.xy.squeeze(0)
-            if len(players_keypoints_detection) == 2:
-                players_keypoints_detection = players_keypoints_detection.unsqueeze(0)
+            players_keypoints_detection = result.keypoints.xy.cpu().numpy()
 
             for player_keypoints_detection in players_keypoints_detection:
                 player_keypoints = PlayerKeypoints(
@@ -307,8 +305,8 @@ class PlayerKeypointsTracker(Tracker):
                             id=i,
                             name=PlayerKeypoints.KEYPOINTS_NAMES[i],
                             xy=(
-                                keypoint[0].item() * ratio_x,
-                                keypoint[1].item() * ratio_y,
+                                float(keypoint[0]) * ratio_x,
+                                float(keypoint[1]) * ratio_y,
                             )
                         )
                         for i, keypoint in enumerate(player_keypoints_detection)

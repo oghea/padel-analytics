@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import json
 from tqdm import tqdm
 from pathlib import Path
+import os
 import numpy as np
 from PIL import Image
 import torch
@@ -231,7 +232,7 @@ class Tracker(ABC):
         Load previously saved predictions
         """
 
-        if self.load_path:
+        if self.load_path and os.path.exists(self.load_path):
 
             print(f"{self.__str__()}: Loading predictions ...")
 
@@ -245,7 +246,7 @@ class Tracker(ABC):
 
             self.results.load(predictions)
         
-        print(f"{self.__str__()}: {self.__len__()} predictions loaded.")
+            print(f"{self.__str__()}: {self.__len__()} predictions loaded.")
 
     def to(self, device: Literal["cuda", "cpu"]) -> None:
         """

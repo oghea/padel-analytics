@@ -21,25 +21,65 @@ The goal of this project is to provide precise and robust analytics using only a
 
 # Setup
 #### 1. Clone this repository.
-#### 2. Setup virtual environment.
+#### 2. Run the automated setup script.
+This script will instantly create a Python virtual environment (`venv`), install all requirements, set up directory structures (`weights/`, `examples/videos/`), and download a sample video.
+```bash
+chmod +x setup.sh
+./setup.sh
 ```
-conda create -n python=3.12 padel_analytics pip
-conda activate padel_analytics
-pip install -r requirements.txt
-```
-#### 3. Install pytorch <https://pytorch.org/get-started/locally/>.
-#### 4. Download weights.
-   The current model weights used are available here https://drive.google.com/drive/folders/1joO7w1Am7B418SIqGBq90YipQl81FMzh?usp=drive_link. Configure the config.py file with your own model checkpoints paths. 
+#### 3. Download weights.
+The script attempts to download the weights automatically. However, if Google Drive blocks the script download, you must manually download the model weights here: [Google Drive link](https://drive.google.com/drive/folders/1joO7w1Am7B418SIqGBq90YipQl81FMzh?usp=drive_link). 
+Place the compiled `.pt` downloaded files inside their newly created respective folders inside the `./weights/` directory (e.g., `./weights/players_detection/yolov8m.pt`).
+
 # Inference
-At the root of this repo, edit the file config.py accordingly and run:
-````
+Before running inference or the dashboard, **always ensure your virtual environment is active**:
+```bash
+source venv/bin/activate
+```
+
+#### Run Web Dashboard (Recommended)
+You can launch an interactive UI to upload videos and analyze data:
+```bash
+streamlit run app.py
+```
+
+#### Run CLI Mode
+At the root of this repo, edit the file `config.py` accordingly and run:
+```bash
 python main.py
-````
+```
 #### VRAM requirements
 Using the default batch sizes one will need to have at least 8GB of VRAM. Reduce batch sizes editing the config.py file according to your needs. 
 #### Implementation details
-Currently this implementation assumes a fixed camera setup. As a result, a UI for selecting court keypoints will pop up asking you to select 12 unique court keypoints that are further used for homographic computations. A video describing the keypoints selection is available at `./examples/videos/select_keypoints.mp4`. Please refer to main.py lines 24-38 where a diagram showcasing keypoints numeration is drawn.
+Currently this implementation assumes a fixed camera setup. As a result, a UI for selecting court keypoints will pop up asking you to select 12 unique court keypoints that are further used for homographic computations.
+
 #### Keypoints selection
+When the window pops up, you **must** click the 12 points in numerical order (from 1 to 12) exactly as shown in this diagram, before pressing any key to exit:
+
+```text
+       11 -------------------- 12
+        |                       |
+        8 ----------- 9 --------10
+        |            |          |
+        |            |          |
+        |            |          |
+        6 ---------------------- 7
+        |            |          |
+        |            |          |
+        |            |          |
+        3 ----------- 4 -------- 5
+        |                       |
+        1 ---------------------- 2
+```
+* **1, 2**: The bottom outer corners of the court.
+* **3, 5**: The bottom service line corners.
+* **4**: The middle intersection of the service line.
+* **6, 7**: The net posts (left and right).
+* **8, 10**: The top service line corners.
+* **9**: The middle intersection of the top service line.
+* **11, 12**: The top outer corners of the court.
+
+![select_keypoints_animation](https://github.com/user-attachments/assets/3c15131f-9943-477b-adeb-782cc32e8946)
 ![select_keypoints_animation](https://github.com/user-attachments/assets/3c15131f-9943-477b-adeb-782cc32e8946)
 #### Inference results
 ![inference](https://github.com/user-attachments/assets/5a7432ff-35a6-4db4-acc2-cdb760b4bd8d)

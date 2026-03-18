@@ -78,7 +78,8 @@ if __name__ == "__main__":
 
     img = next(first_frame_generator)
 
-    if FIXED_COURT_KEYPOINTS_LOAD_PATH is not None:
+    import os
+    if FIXED_COURT_KEYPOINTS_LOAD_PATH is not None and os.path.exists(FIXED_COURT_KEYPOINTS_LOAD_PATH):
         with open(FIXED_COURT_KEYPOINTS_LOAD_PATH, "r") as f:
             SELECTED_KEYPOINTS = json.load(f)
     else:
