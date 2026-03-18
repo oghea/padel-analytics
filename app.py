@@ -23,6 +23,7 @@ from visualizations.padel_court import padel_court_2d
 # from estimate_velocity import BallVelocityEstimator, ImpactType  # TODO: missing module
 from utils.video import save_video
 from config import *
+from config import save_to_history, list_history, load_from_history
 
 COLLECT_DATA = True
 
@@ -132,6 +133,37 @@ if "keypoints_tracker" not in st.session_state:
 if "runner" not in st.session_state:
     st.session_state["runner"] = None
 
+if "loaded_from_history" not in st.session_state:
+    st.session_state["loaded_from_history"] = None
+
+# --- Sidebar: Analysis History ---
+with st.sidebar:
+    st.header("📂 Analysis History")
+    history_entries = list_history()
+    if history_entries:
+        for entry in history_entries:
+            col1, col2 = st.columns([3, 1])
+            with col1:
+                st.caption(f"🎬 {entry['source_video']}")
+                st.caption(f"🕐 {entry['analyzed_at'][:19] if entry['analyzed_at'] else 'Unknown'}")
+            with col2:
+                if st.button("Load", key=f"load_{entry['name']}"):
+                    load_from_history(entry['path'])
+                    # Load the saved DataFrame from data.csv
+                    data_csv_path = os.path.join(entry['path'], "data.csv")
+                    if os.path.exists(data_csv_path):
+                        st.session_state["df"] = pd.read_csv(data_csv_path)
+                    else:
+                        st.session_state["df"] = None
+                    # Set video state so the UI renders
+                    if os.path.exists("tmp.mp4"):
+                        st.session_state["video"] = "tmp.mp4"
+                    st.session_state["loaded_from_history"] = entry['path']
+                    st.rerun()
+            st.divider()
+    else:
+        st.info("No past analyses yet. Upload a video to get started!")
+
 st.title("Padel Analytics")
 
 with st.form("run-video"):
@@ -145,6 +177,7 @@ if upload_video or st.session_state["video"] is not None:
 
     if upload_video:
         st.session_state["df"] = None
+        st.session_state["loaded_from_history"] = None
         os.system(f"ffmpeg -y -i {upload_video_path} -vcodec libx264 tmp.mp4")
 
     if not os.path.exists("tmp.mp4"):
@@ -250,6 +283,13 @@ if upload_video or st.session_state["video"] is not None:
             st.session_state["df"]  = runner.data_analytics.into_dataframe(
                 runner.video_info.fps,
             )
+
+            # Save DataFrame to data.csv so history can capture it
+            st.session_state["df"].to_csv("data.csv", index=False)
+
+            # Auto-save to history (only for fresh analyses, not history loads)
+            if st.session_state["loaded_from_history"] is None:
+                save_to_history(upload_video_path)
 
             st.success("Done.")
     

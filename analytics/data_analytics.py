@@ -51,14 +51,9 @@ class DataPoint:
             print("data_analytics: WARNING(Missing players position)")
             return None
         
-        players_ids = []
-        for i, player_pos in enumerate(deepcopy(self.players_position)):
-            player_id = player_pos.id
-
-            if player_id in (1, 2, 3, 4):
-                players_ids.append(player_id)
-            else:
-                del self.players_position[i]
+        # Filter out players with invalid IDs safely (no delete-while-iterating)
+        self.players_position = [p for p in self.players_position if p.id in (1, 2, 3, 4)]
+        players_ids = [p.id for p in self.players_position]
 
         if len(players_ids) != len(set(players_ids)):
             raise InvalidDataPoint("N-plicate player id")
