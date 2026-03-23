@@ -10,6 +10,7 @@ __all__ = [
     "ShotEvent",
     "ShotFeatures",
     "ImpactDetector",
+    "ShotClassifier",
     "DIRECTION_CHANGE_THRESHOLD",
     "PLAYER_DISTANCE_THRESHOLD",
     "ARM_CONFIRM_WINDOW",
@@ -360,3 +361,165 @@ class ImpactDetector:
             last_impact_frame = change_frame
 
         return events
+
+
+# ---------------------------------------------------------------------------
+# ShotClassifier
+# ---------------------------------------------------------------------------
+
+
+class ShotClassifier:
+    """
+    Rule-based classifier that maps ShotEvents to ShotTypes.
+
+    Parameters
+    ----------
+    fps:
+        Video frames per second (used for speed computation).
+    frame_height:
+        Video frame height in pixels (used for pixel-dy threshold).
+    """
+
+    SMASH_MIN_SPEED = 12.0   # m/s
+    LOB_MAX_SPEED = 12.0     # m/s
+    DRIVE_MIN_SPEED = 8.0    # m/s
+    PIXEL_DY_RATIO = 0.02
+    NET_ZONE_THRESHOLD = 5.0  # metres
+    HEAD_FRAME_COUNT = 3      # minimum frames hand must be above head/shoulder
+
+    def __init__(self, fps: float, frame_height: int) -> None:
+        self.fps = fps
+        self.frame_height = frame_height
+        self._pixel_dy_threshold = self.PIXEL_DY_RATIO * frame_height
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def classify(
+        self, events: list[ShotEvent]
+    ) -> list[tuple[ShotEvent, ShotType]]:
+        """Classify each ShotEvent and return (event, ShotType) pairs."""
+        results: list[tuple[ShotEvent, ShotType]] = []
+        for event in events:
+            features = self._extract_features(event)
+            shot_type = self._apply_rules(features)
+            results.append((event, shot_type))
+        return results
+
+    # ------------------------------------------------------------------
+    # Feature extraction
+    # ------------------------------------------------------------------
+
+    def _extract_features(self, event: ShotEvent) -> ShotFeatures:
+        """Derive ShotFeatures from a ShotEvent's context windows."""
+        window_kp = event.player_keypoints_window
+        window_bp = event.ball_positions_window
+        window_bm = event.ball_meters_window
+        hitting_hand = event.hitting_hand
+
+        n = len(window_kp)
+        mid = n // 2
+
+        hand_key = f"{hitting_hand}_hand"
+        shoulder_key = f"{hitting_hand}_shoulder"
+
+        # ---- hand position relative to head / shoulder ----
+        above_head_count = 0
+        above_shoulder_count = 0
+        for pk in window_kp:
+            if pk is None:
+                continue
+            try:
+                kp_map = pk.keypoints_by_name
+                hand_y = kp_map[hand_key].xy[1]
+                head_y = kp_map["head"].xy[1]
+                shoulder_y = kp_map[shoulder_key].xy[1]
+                # In pixel coords, smaller y = higher on screen
+                if hand_y < head_y:
+                    above_head_count += 1
+                if hand_y < shoulder_y:
+                    above_shoulder_count += 1
+            except (KeyError, AttributeError, TypeError):
+                continue
+
+        hand_above_head = above_head_count >= self.HEAD_FRAME_COUNT
+        hand_above_shoulder = above_shoulder_count >= self.HEAD_FRAME_COUNT
+
+        # ---- ball pixel dy (average per-frame Y change over 3 frames after impact) ----
+        ball_pixel_dy = 0.0
+        try:
+            y_mid = window_bp[mid].xy[1]
+            y_mid3 = window_bp[mid + 3].xy[1]
+            ball_pixel_dy = (y_mid3 - y_mid) / 3.0
+        except (IndexError, AttributeError, TypeError):
+            pass
+
+        # ---- ball court speed (m/s) using metres window ----
+        ball_court_speed = 0.0
+        try:
+            pos_mid = window_bm[mid]
+            pos_mid2 = window_bm[mid + 2]
+            if pos_mid is not None and pos_mid2 is not None:
+                dx = pos_mid2[0] - pos_mid[0]
+                dy = pos_mid2[1] - pos_mid[1]
+                dist = math.sqrt(dx * dx + dy * dy)
+                time_elapsed = 2.0 / self.fps
+                ball_court_speed = dist / time_elapsed
+        except (IndexError, TypeError, ZeroDivisionError):
+            pass
+
+        # ---- player court zone ----
+        player_y = event.player_position_proj_meters[1]
+        if abs(player_y) < self.NET_ZONE_THRESHOLD:
+            player_court_zone = "net"
+        else:
+            player_court_zone = "baseline"
+
+        return ShotFeatures(
+            hand_above_head=hand_above_head,
+            hand_above_shoulder=hand_above_shoulder,
+            ball_pixel_dy=ball_pixel_dy,
+            ball_court_speed=ball_court_speed,
+            player_court_zone=player_court_zone,
+        )
+
+    # ------------------------------------------------------------------
+    # Rule engine
+    # ------------------------------------------------------------------
+
+    def _apply_rules(self, f: ShotFeatures) -> ShotType:
+        """Apply classification rules in priority order; first match wins."""
+        # 1. Smash: hand above head + ball going down + high speed
+        if (
+            f.hand_above_head
+            and f.ball_pixel_dy > 0
+            and f.ball_court_speed > self.SMASH_MIN_SPEED
+        ):
+            return ShotType.SMASH
+
+        # 2. Lob: ball going clearly up (large negative pixel dy) + slow
+        if (
+            f.ball_pixel_dy < -self._pixel_dy_threshold
+            and f.ball_court_speed < self.LOB_MAX_SPEED
+        ):
+            return ShotType.LOB
+
+        # 3. Bandeja/Vibora: hand above shoulder (but not smash)
+        if f.hand_above_shoulder:
+            return ShotType.BANDEJA_VIBORA
+
+        # 4. Volley: net zone + hand not above shoulder
+        if f.player_court_zone == "net" and not f.hand_above_shoulder:
+            return ShotType.VOLLEY
+
+        # 5. Drive: baseline + hand not above shoulder + fast ball
+        if (
+            f.player_court_zone == "baseline"
+            and not f.hand_above_shoulder
+            and f.ball_court_speed > self.DRIVE_MIN_SPEED
+        ):
+            return ShotType.DRIVE
+
+        # 6. Unknown: no rule matched
+        return ShotType.UNKNOWN
