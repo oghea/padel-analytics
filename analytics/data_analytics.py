@@ -299,10 +299,10 @@ class DataAnalytics:
                     axis=1,
                 )
         
-        return df
+        return df.copy()
 
 
-        
+
 
 
 
