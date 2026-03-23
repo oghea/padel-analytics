@@ -1,8 +1,11 @@
 """ Streamlit dashboard to interact with the data collected """
 
+import cv2
 import json
 import numpy as np
 import os
+import shutil
+import subprocess
 import streamlit as st
 import plotly.graph_objects as go
 import pandas as pd
@@ -10,13 +13,13 @@ import supervision as sv
 import pims
 
 from trackers import (
-    Keypoint, 
-    Keypoints, 
-    PlayerTracker, 
+    Keypoint,
+    Keypoints,
+    PlayerTracker,
     PlayerKeypointsTracker,
-    BallTracker, 
+    BallTracker,
     KeypointsTracker,
-    TrackingRunner
+    TrackingRunner,
 )
 from analytics import DataAnalytics
 from visualizations.padel_court import padel_court_2d
@@ -24,17 +27,21 @@ from visualizations.padel_court import padel_court_2d
 from utils.video import save_video
 from config import *
 
+if not shutil.which("ffmpeg"):
+    st.error("ffmpeg is required but not found. Please install ffmpeg.")
+    st.stop()
+
 COLLECT_DATA = True
 
 
 @st.fragment
 def velocity_estimator(video_info: sv.VideoInfo):
-        
+
     frame_index = st.slider(
-        "Frames", 
-        0, 
-        video_info.total_frames, 
-        1, 
+        "Frames",
+        0,
+        video_info.total_frames,
+        1,
     )
 
     image = np.array(st.session_state["video"][frame_index])
@@ -42,12 +49,12 @@ def velocity_estimator(video_info: sv.VideoInfo):
 
     with st.form("choose-frames"):
         frame_index_t0 = st.number_input(
-            "First frame: ", 
+            "First frame: ",
             min_value=0,
             max_value=video_info.total_frames,
         )
         frame_index_t1 = st.number_input(
-            "Second frame: ", 
+            "Second frame: ",
             min_value=1,
             max_value=video_info.total_frames,
         )
@@ -100,10 +107,10 @@ def velocity_estimator(video_info: sv.VideoInfo):
                     ],
                     marker= dict(
                         size=10,
-                        symbol= "arrow-bar-up", 
+                        symbol= "arrow-bar-up",
                         angleref="previous",
                     ),
-                )                    
+                )
             )
             st.plotly_chart(padel_court)
 
@@ -132,6 +139,12 @@ if "keypoints_tracker" not in st.session_state:
 if "runner" not in st.session_state:
     st.session_state["runner"] = None
 
+if "projected_court" not in st.session_state:
+    st.session_state["projected_court"] = None
+
+if "video_info" not in st.session_state:
+    st.session_state["video_info"] = None
+
 st.title("Padel Analytics")
 
 with st.form("run-video"):
@@ -153,19 +166,72 @@ if upload_video or st.session_state["video"] is not None:
 
     if st.session_state["df"] is None:
 
+        # ── Auto court detection ──────────────────────────────────
+        auto_detected_keypoints = None
+        auto_detect_confidence = 0.0
+
+        with st.spinner("Detecting court keypoints ..."):
+            model_path = KEYPOINTS_TRACKER_MODEL
+            if not os.path.exists(model_path):
+                st.error(f"Court keypoints model not found at {model_path}")
+                st.stop()
+
+            detector = KeypointsTracker(
+                model_path=model_path,
+                batch_size=KEYPOINTS_TRACKER_BATCH_SIZE,
+                model_type="yolo",
+                fixed_keypoints_detection=None,
+            )
+
+            cap = cv2.VideoCapture("tmp.mp4")
+            ret, first_frame = cap.read()
+            cap.release()
+
+            if not ret:
+                st.error("Could not read first frame from video.")
+                st.stop()
+
+            auto_detected_keypoints, auto_detect_confidence = detector.detect_single_frame(first_frame)
+
+        # If low confidence, show preview for user to accept/reject
+        if auto_detect_confidence < AUTO_DETECT_CONFIDENCE_THRESHOLD:
+            st.warning(
+                f"Auto-detection confidence is low ({auto_detect_confidence:.2f}). "
+                f"Threshold: {AUTO_DETECT_CONFIDENCE_THRESHOLD}"
+            )
+            # Draw detected points on first frame
+            preview = first_frame.copy()
+            for idx, kp in enumerate(auto_detected_keypoints):
+                pt = (int(kp[0]), int(kp[1]))
+                cv2.circle(preview, pt, 8, (0, 255, 0), -1)
+                cv2.putText(preview, str(idx), (pt[0] + 10, pt[1] - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+            st.image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB), caption="Detected court keypoints")
+
+            col_accept, col_reject = st.columns(2)
+            with col_accept:
+                accept = st.button("Accept keypoints")
+            with col_reject:
+                reject = st.button("Reject keypoints")
+
+            if reject:
+                st.error("Court detection rejected. Please provide a video with a clearer court view.")
+                st.stop()
+            if not accept:
+                st.info("Please accept or reject the detected keypoints to continue.")
+                st.stop()
+
+        SELECTED_KEYPOINTS = auto_detected_keypoints
+
         with st.spinner("Analysing video ..."):
-    
-            video_info = sv.VideoInfo.from_video_path(video_path="tmp.mp4")  
+
+            video_info = sv.VideoInfo.from_video_path(video_path="tmp.mp4")
             fps, w, h, total_frames = (
-                video_info.fps, 
+                video_info.fps,
                 video_info.width,
                 video_info.height,
                 video_info.total_frames,
-            ) 
-            
-            if FIXED_COURT_KEYPOINTS_LOAD_PATH is not None:
-                with open(FIXED_COURT_KEYPOINTS_LOAD_PATH, "r") as f:
-                    SELECTED_KEYPOINTS = json.load(f)
+            )
 
             st.session_state["fixed_keypoints_detection"] = Keypoints(
                 [
@@ -182,9 +248,9 @@ if upload_video or st.session_state["video"] is not None:
             polygon_zone = sv.PolygonZone(
                 np.concatenate(
                     (
-                        np.expand_dims(keypoints_array[0], axis=0), 
-                        np.expand_dims(keypoints_array[1], axis=0), 
-                        np.expand_dims(keypoints_array[-1], axis=0), 
+                        np.expand_dims(keypoints_array[0], axis=0),
+                        np.expand_dims(keypoints_array[1], axis=0),
+                        np.expand_dims(keypoints_array[-1], axis=0),
                         np.expand_dims(keypoints_array[-2], axis=0),
                     ),
                     axis=0
@@ -231,10 +297,10 @@ if upload_video or st.session_state["video"] is not None:
 
             runner = TrackingRunner(
                 trackers=[
-                    st.session_state["players_tracker"], 
-                    st.session_state["player_keypoints_tracker"], 
+                    st.session_state["players_tracker"],
+                    st.session_state["player_keypoints_tracker"],
                     st.session_state["ball_tracker"],
-                    st.session_state["keypoints_tracker"],    
+                    st.session_state["keypoints_tracker"],
                 ],
                 video_path="tmp.mp4",
                 inference_path=OUTPUT_VIDEO_PATH,
@@ -247,31 +313,29 @@ if upload_video or st.session_state["video"] is not None:
 
             st.session_state["runner"] = runner
 
-            st.session_state["df"]  = runner.data_analytics.into_dataframe(
+            st.session_state["df"] = runner.data_analytics.into_dataframe(
                 runner.video_info.fps,
             )
 
             st.success("Done.")
-    
+
     st.session_state["video"] = "tmp.mp4"  # pims.Video disabled — not needed without velocity estimator
     st.subheader("Uploaded Video")
     st.video("tmp.mp4")
-    
+
     # estimate_velocity = st.checkbox("Calculate Ball Velocity")  # TODO: missing module
     # if estimate_velocity:
     #     st.write("Select a frame to calculate ball velocity:")
     #     velocity_estimator(st.session_state["runner"].video_info)
-    
+
     if st.session_state["df"] is not None:
         st.header("Collected data")
         st.write("First 5 rows")
         st.dataframe(st.session_state["df"].head())
-        st.markdown(f"- Number of rows: {len(st.session_state["df"])}")
-        # st.write("- Columns: ")
-        # st.write(st.session_state["df"].columns)
+        st.markdown(f"- Number of rows: {len(st.session_state['df'])}")
 
         velocity_type_choice = st.radio(
-            "Type", 
+            "Type",
             ["Horizontal", "Vertical", "Absolute"],
         )
         velocity_type_mapper = {
@@ -285,7 +349,7 @@ if upload_video or st.session_state["video"] is not None:
         for player_id in (1, 2, 3, 4):
             fig.add_trace(
                 go.Scatter(
-                    x=st.session_state["df"]["time"], 
+                    x=st.session_state["df"]["time"],
                     y=np.abs(
                         st.session_state["df"][
                             f"player{player_id}_V{velocity_type}4"
@@ -327,12 +391,12 @@ if upload_video or st.session_state["video"] is not None:
         st.plotly_chart(fig)
 
         st.subheader("Analyze players position, velocity and acceleration")
-        
+
         col1, col2 = st.columns((1, 1))
 
         with col1:
             player_choice = st.radio("Player: ", options=[1, 2, 3, 4])
-        
+
         with col2:
             min_value = st.session_state["df"][
                 f"player{player_choice}_V{velocity_type}4"
@@ -342,7 +406,7 @@ if upload_video or st.session_state["video"] is not None:
             ].abs().max()
             velocity_interval = st.slider(
                 "Velocity Interval",
-                min_value, 
+                min_value,
                 max_value,
                 (min_value, max_value),
             )
@@ -355,7 +419,7 @@ if upload_video or st.session_state["video"] is not None:
         df_scatter = st.session_state["df"].query(
             "@min_choice <= QUERY_VELOCITY <= @max_choice"
         )
-            
+
         padel_court.add_trace(
             go.Scatter(
                 x=df_scatter[f"player{player_choice}_x"],
@@ -383,7 +447,7 @@ if upload_video or st.session_state["video"] is not None:
         padel_court = padel_court_2d()
         time_span = st.slider(
             "Time Interval",
-            0.0, 
+            0.0,
             st.session_state["df"]["time"].max(),
         )
         df_time = st.session_state["df"].query(
@@ -412,7 +476,6 @@ if upload_video or st.session_state["video"] is not None:
         )
         st.plotly_chart(padel_court)
 
-        
 
         def plotly_fig2array(fig):
             """
@@ -434,7 +497,7 @@ if upload_video or st.session_state["video"] is not None:
             for t in st.session_state["df"]["time"]:
 
                 print("HERE1")
-    
+
                 x_values = st.session_state["df"].query(
                     "time <= @t"
                 )[f"player{player_choice}_x"]
@@ -471,26 +534,12 @@ if upload_video or st.session_state["video"] is not None:
 
         # for frame in court_frames(player_choice, velocity_type):
         #     print(type(frame))
-        #    break    
+        #    break
 
         # save_video(
-        #     court_frames(player_choice, velocity_type), 
-        #   "positions.mp4", 
+        #     court_frames(player_choice, velocity_type),
+        #   "positions.mp4",
         #     fps=st.session_state["runner"].video_info.fps,
         #    w=st.session_state["runner"].video_info.width,
         #    h=st.session_state["runner"].video_info.height,
         #)
-
-        
-
-        
-        
-        
-
-        
-        
-        
-
- 
-        
-
