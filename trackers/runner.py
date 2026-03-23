@@ -74,6 +74,7 @@ class TrackingRunner:
             print("-"*40)
 
         self.projected_court = ProjectedCourt(self.video_info)
+        self.shot_events = []
         if collect_data:
             print("runner: Ready for data collection")
             self.data_analytics = DataAnalytics()
@@ -156,6 +157,19 @@ class TrackingRunner:
                 is_fixed_keypoints=self.is_fixed_keypoints,
             )
 
+            # Draw shot labels
+            for event, shot_type in self.shot_events:
+                if event.frame <= frame_index <= event.frame + 15:
+                    if players_detection is not None:
+                        for player in players_detection:
+                            if player.id == event.player_id:
+                                label_pos = (player.top_left[0], player.top_left[1] - 10)
+                                output_frame = self.projected_court.draw_shot_label(
+                                    output_frame, label_pos,
+                                    shot_type.value, event.player_id,
+                                )
+                                break
+
             """ CAREFUL HERE (READ THE CODE CAREFULLY)"""
 
             if self.data_analytics is not None:
@@ -234,7 +248,35 @@ class TrackingRunner:
             print(f"{str(tracker)}: {t1 - t0} inference time.")
 
             tracker.save_predictions()
-        
+
+        # Shot classification
+        from analytics.shot_classifier import ImpactDetector, ShotClassifier
+
+        players_tracker = self.trackers.get("players_tracker")
+        ball_tracker = self.trackers.get("ball_tracker")
+        kp_tracker = self.trackers.get("keypoints_tracker")
+        pkp_tracker = self.trackers.get("players_keypoints_tracker")
+
+        if all(t is not None for t in [players_tracker, ball_tracker, kp_tracker, pkp_tracker]):
+            detector = ImpactDetector(
+                ball_detections=ball_tracker.results.predictions,
+                players_detections=players_tracker.results.predictions,
+                player_keypoints_detections=pkp_tracker.results.predictions,
+                keypoints_detections=kp_tracker.results.predictions,
+                projected_court=self.projected_court,
+                fps=self.video_info.fps,
+                frame_height=self.video_info.height,
+            )
+            events = detector.detect()
+            classifier = ShotClassifier(
+                fps=self.video_info.fps,
+                frame_height=self.video_info.height,
+            )
+            self.shot_events = classifier.classify(events)
+            print(f"runner: Detected {len(self.shot_events)} shot events")
+        else:
+            self.shot_events = []
+
         self.draw_and_collect_data()
 
         

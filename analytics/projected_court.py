@@ -605,6 +605,26 @@ class ProjectedCourt:
 
         return projected_ball.draw_projection(frame)
 
+    SHOT_COLORS = {
+        "Smash": (255, 0, 0),
+        "Lob": (0, 255, 0),
+        "Bandeja/Vibora": (255, 165, 0),
+        "Volley": (0, 0, 255),
+        "Drive": (255, 255, 0),
+        "Unknown": (128, 128, 128),
+    }
+
+    def draw_shot_label(self, frame, position, shot_type_name, player_id):
+        """Draw shot type label near a player."""
+        color = self.SHOT_COLORS.get(shot_type_name, (128, 128, 128))
+        label = f"P{player_id}: {shot_type_name}"
+        x, y = position
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+        cv2.rectangle(frame, (x, y - th - 10), (x + tw + 10, y), color, -1)
+        cv2.putText(frame, label, (x + 5, y - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        return frame
+
     def draw_projections_and_collect_data(
         self, 
         frame: np.ndarray,
