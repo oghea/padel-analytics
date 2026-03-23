@@ -738,10 +738,11 @@ if upload_video or st.session_state["video"] is not None:
             st.subheader("Shot Distribution")
             if len(shot_df) > 0:
                 pivot = pd.crosstab(
-                    shot_df["player_id"], shot_df["shot_type"],
+                    shot_df["player_id"].astype(str), shot_df["shot_type"],
                 )
                 pivot.loc["Total"] = pivot.sum()
                 pivot["Total"] = pivot.sum(axis=1)
+                pivot = pivot.astype(int)
                 st.dataframe(pivot)
 
             # Timeline chart
