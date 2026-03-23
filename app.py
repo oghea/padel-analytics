@@ -35,28 +35,47 @@ COLLECT_DATA = True
 
 
 @st.fragment
-def velocity_estimator(video_info: sv.VideoInfo):
+def velocity_estimator():
+    """Ball velocity estimator using BallVelocityEstimator with projected court."""
+    from analytics.estimate_velocity import BallVelocityEstimator, BallVelocity, BallVelocityData, ImpactType
+
+    video_info = st.session_state["video_info"]
+    projected_court = st.session_state["projected_court"]
+
+    if video_info is None or projected_court is None:
+        st.error("Video info or projected court not available. Please run analysis first.")
+        st.stop()
+
+    # Use cv2 to extract frames
+    cap = cv2.VideoCapture("tmp.mp4")
+    if not cap.isOpened():
+        st.error("Cannot open video file.")
+        st.stop()
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     frame_index = st.slider(
         "Frames",
         0,
-        video_info.total_frames,
-        1,
+        total_frames - 1,
+        0,
     )
 
-    image = np.array(st.session_state["video"][frame_index])
-    st.image(image)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+    ret, frame = cap.read()
+    if ret:
+        st.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
     with st.form("choose-frames"):
         frame_index_t0 = st.number_input(
             "First frame: ",
             min_value=0,
-            max_value=video_info.total_frames,
+            max_value=total_frames - 1,
         )
         frame_index_t1 = st.number_input(
             "Second frame: ",
             min_value=1,
-            max_value=video_info.total_frames,
+            max_value=total_frames - 1,
         )
         impact_type_ch = st.radio(
             "Impact type: ",
@@ -64,55 +83,80 @@ def velocity_estimator(video_info: sv.VideoInfo):
         )
         get_Vz = st.radio(
             "Consider difference in ball altitude: ",
-            options=[False, True]
+            options=[False, True],
         )
-
         estimate = st.form_submit_button("Calculate velocity")
 
     if estimate:
-
-        assert frame_index_t0 < frame_index_t1
+        if frame_index_t0 >= frame_index_t1:
+            st.error("First frame must be before second frame.")
+            st.stop()
 
         if st.session_state["players_tracker"] is None:
-            st.error("Data missing.")
+            st.error("Data missing. Please run analysis first.")
+            st.stop()
+
+        estimator = BallVelocityEstimator(
+            source_video_fps=video_info.fps,
+            projected_court=projected_court,
+            players_detections=st.session_state["players_tracker"].results.predictions,
+            ball_detections=st.session_state["ball_tracker"].results.predictions,
+            keypoints_detections=st.session_state["keypoints_tracker"].results.predictions,
+        )
+
+        if impact_type_ch == "Floor":
+            impact_type = ImpactType.FLOOR
         else:
-            estimator = BallVelocityEstimator(
-                source_video_fps=video_info.fps,
-                players_detections=st.session_state["players_tracker"].results.predictions,
-                ball_detections=st.session_state["ball_tracker"].results.predictions,
-                keypoints_detections=st.session_state["keypoints_tracker"].results.predictions,
-            )
+            impact_type = ImpactType.RACKET
 
-            if impact_type_ch == "Floor":
-                impact_type = ImpactType.FLOOR
-            elif impact_type_ch == "Player":
-                impact_type = ImpactType.RACKET
-
+        try:
             ball_velocity_data, ball_velocity = estimator.estimate_velocity(
                 frame_index_t0, frame_index_t1, impact_type, get_Vz=get_Vz,
             )
-            st.write(ball_velocity)
-            st.write("Velocity: ", ball_velocity.norm)
-            st.image(ball_velocity_data.draw_velocity(st.session_state["video"]))
-            padel_court = padel_court_2d()
-            padel_court.add_trace(
-                go.Scatter(
-                    x=[
-                        ball_velocity_data.position_t0_proj[0],
-                        ball_velocity_data.position_t1_proj[0],
-                    ],
-                    y=[
-                        ball_velocity_data.position_t0_proj[1]*-1,
-                        ball_velocity_data.position_t1_proj[1]*-1,
-                    ],
-                    marker= dict(
-                        size=10,
-                        symbol= "arrow-bar-up",
-                        angleref="previous",
-                    ),
-                )
+        except ValueError as e:
+            st.error(str(e))
+            st.stop()
+
+        # Show speed metrics
+        col_ms, col_kmh = st.columns(2)
+        with col_ms:
+            st.metric("Speed (m/s)", f"{ball_velocity.norm:.2f}")
+        with col_kmh:
+            st.metric("Speed (km/h)", f"{ball_velocity.norm * 3.6:.2f}")
+
+        st.write(f"Vx: {ball_velocity.vx:.2f} m/s, Vy: {ball_velocity.vy:.2f} m/s")
+
+        # Draw velocity arrow on frame
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index_t0)
+        ret_t0, frame_t0 = cap.read()
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index_t1)
+        ret_t1, frame_t1 = cap.read()
+        if ret_t0 and ret_t1:
+            annotated = ball_velocity_data.draw_velocity(frame_t0, frame_t1)
+            st.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB))
+
+        # 2D court trajectory plot
+        padel_court = padel_court_2d()
+        padel_court.add_trace(
+            go.Scatter(
+                x=[
+                    ball_velocity_data.position_t0_proj[0],
+                    ball_velocity_data.position_t1_proj[0],
+                ],
+                y=[
+                    ball_velocity_data.position_t0_proj[1] * -1,
+                    ball_velocity_data.position_t1_proj[1] * -1,
+                ],
+                marker=dict(
+                    size=10,
+                    symbol="arrow-bar-up",
+                    angleref="previous",
+                ),
             )
-            st.plotly_chart(padel_court)
+        )
+        st.plotly_chart(padel_court)
+
+    cap.release()
 
 
 if "video" not in st.session_state:
@@ -347,10 +391,10 @@ if upload_video or st.session_state["video"] is not None:
         else:
             st.info("Annotated video not available yet.")
 
-    # estimate_velocity = st.checkbox("Calculate Ball Velocity")  # TODO: missing module
-    # if estimate_velocity:
-    #     st.write("Select a frame to calculate ball velocity:")
-    #     velocity_estimator(st.session_state["runner"].video_info)
+    estimate_velocity_cb = st.checkbox("Calculate Ball Velocity")
+    if estimate_velocity_cb:
+        st.write("Select a frame to calculate ball velocity:")
+        velocity_estimator()
 
     if st.session_state["df"] is not None:
         st.header("Collected data")
