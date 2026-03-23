@@ -1,7 +1,6 @@
 """ Streamlit dashboard to interact with the data collected """
 
 import cv2
-import json
 import numpy as np
 import os
 import shutil
@@ -10,8 +9,6 @@ import streamlit as st
 import plotly.graph_objects as go
 import pandas as pd
 import supervision as sv
-import pims
-
 from trackers import (
     Keypoint,
     Keypoints,
@@ -23,8 +20,6 @@ from trackers import (
 )
 from analytics import DataAnalytics
 from visualizations.padel_court import padel_court_2d
-# from estimate_velocity import BallVelocityEstimator, ImpactType  # TODO: missing module
-from utils.video import save_video
 from config import *
 
 if not shutil.which("ffmpeg"):
@@ -202,7 +197,14 @@ if upload_video or st.session_state["video"] is not None:
 
     if upload_video:
         st.session_state["df"] = None
-        os.system(f"ffmpeg -y -i {upload_video_path} -vcodec libx264 tmp.mp4")
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-i", upload_video_path, "-vcodec", "libx264", "tmp.mp4"],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            st.error(f"ffmpeg transcoding failed: {result.stderr[:500]}")
+            st.stop()
 
     if not os.path.exists("tmp.mp4"):
         st.warning("Please upload a video first.")
