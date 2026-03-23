@@ -182,9 +182,9 @@ class ImpactDetector:
 class ShotClassifier:
     """Pass 2: Classify each ShotEvent into a shot type."""
 
-    SMASH_MIN_SPEED = 15.0  # m/s
-    LOB_MAX_SPEED = 15.0  # m/s
-    DRIVE_MIN_SPEED = 10.0  # m/s
+    SMASH_MIN_SPEED = 12.0  # m/s
+    LOB_MAX_SPEED = 12.0  # m/s
+    DRIVE_MIN_SPEED = 8.0  # m/s
     PIXEL_DY_RATIO = 0.02  # ball_pixel_dy threshold as fraction of frame height
     NET_ZONE_THRESHOLD = 5.0  # meters from center
 
