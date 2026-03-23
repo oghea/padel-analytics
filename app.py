@@ -312,16 +312,40 @@ if upload_video or st.session_state["video"] is not None:
             runner.run()
 
             st.session_state["runner"] = runner
+            st.session_state["projected_court"] = runner.projected_court
+            st.session_state["video_info"] = runner.video_info
 
             st.session_state["df"] = runner.data_analytics.into_dataframe(
                 runner.video_info.fps,
             )
 
+            # Transcode results video to H.264 for web playback
+            transcode_result = subprocess.run(
+                ["ffmpeg", "-y", "-i", "results.mp4", "-vcodec", "libx264", "results_web.mp4"],
+                capture_output=True,
+                text=True,
+            )
+            if transcode_result.returncode != 0:
+                st.warning(f"Could not transcode results video: {transcode_result.stderr[:300]}")
+
             st.success("Done.")
 
-    st.session_state["video"] = "tmp.mp4"  # pims.Video disabled — not needed without velocity estimator
-    st.subheader("Uploaded Video")
-    st.video("tmp.mp4")
+    st.session_state["video"] = "tmp.mp4"
+
+    # Display original and annotated video side-by-side
+    st.subheader("Video")
+    vid_col1, vid_col2 = st.columns(2)
+    with vid_col1:
+        st.caption("Original")
+        st.video("tmp.mp4")
+    with vid_col2:
+        st.caption("Annotated")
+        if os.path.exists("results_web.mp4"):
+            st.video("results_web.mp4")
+        elif os.path.exists("results.mp4"):
+            st.video("results.mp4")
+        else:
+            st.info("Annotated video not available yet.")
 
     # estimate_velocity = st.checkbox("Calculate Ball Velocity")  # TODO: missing module
     # if estimate_velocity:
