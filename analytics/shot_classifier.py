@@ -55,7 +55,7 @@ class ShotFeatures:
 # ---------------------------------------------------------------------------
 
 DIRECTION_CHANGE_THRESHOLD = 0
-PLAYER_DISTANCE_THRESHOLD = 2.0  # metres
+PLAYER_DISTANCE_THRESHOLD = 4.0  # metres (widened for projection inaccuracy)
 ARM_CONFIRM_WINDOW = 3           # frames either side of the direction change
 MIN_IMPACT_GAP = 5               # minimum frames between two impacts
 WINDOW_SIZE = 5                  # context window for keypoints / ball data
@@ -317,14 +317,19 @@ class ImpactDetector:
             w_start = max(0, change_frame - WINDOW_SIZE)
             w_end = min(self.n_frames, change_frame + WINDOW_SIZE + 1)
 
-            player_keypoints_window = [
-                self.player_keypoints_detections[f]
-                for f in range(w_start, w_end)
-            ]
-            ball_positions_window = [
-                self.ball_detections[f]
-                for f in range(w_start, w_end)
-            ]
+            # Match the hitting player to their skeleton in each frame
+            player_keypoints_window = []
+            for f in range(w_start, w_end):
+                pkf = self.player_keypoints_detections[f] if f < len(self.player_keypoints_detections) else None
+                matched = self._match_player_to_keypoints(best_player, pkf)
+                player_keypoints_window.append(matched)
+            ball_positions_window = []
+            for f in range(w_start, w_end):
+                b = self.ball_detections[f]
+                if b is not None and getattr(b, "visibility", 0) == 1:
+                    ball_positions_window.append(b)
+                else:
+                    ball_positions_window.append(None)
 
             # Project ball positions to metres
             ball_meters_window = []
@@ -380,12 +385,12 @@ class ShotClassifier:
         Video frame height in pixels (used for pixel-dy threshold).
     """
 
-    SMASH_MIN_SPEED = 12.0   # m/s
-    LOB_MAX_SPEED = 12.0     # m/s
-    DRIVE_MIN_SPEED = 8.0    # m/s
-    PIXEL_DY_RATIO = 0.02
+    SMASH_MIN_SPEED = 5.0    # m/s (lowered — court speed is 2D approximation)
+    LOB_MAX_SPEED = 15.0     # m/s
+    DRIVE_MIN_SPEED = 4.0    # m/s
+    PIXEL_DY_RATIO = 0.01    # lowered for sensitivity
     NET_ZONE_THRESHOLD = 5.0  # metres
-    HEAD_FRAME_COUNT = 3      # minimum frames hand must be above head/shoulder
+    HEAD_FRAME_COUNT = 2      # lowered — 2 frames is enough to confirm overhead
 
     def __init__(self, fps: float, frame_height: int) -> None:
         self.fps = fps
@@ -404,6 +409,13 @@ class ShotClassifier:
         for event in events:
             features = self._extract_features(event)
             shot_type = self._apply_rules(features)
+            print(
+                f"shot_classifier: frame={event.frame} player={event.player_id} "
+                f"hand={event.hitting_hand} above_head={features.hand_above_head} "
+                f"above_shoulder={features.hand_above_shoulder} "
+                f"ball_dy={features.ball_pixel_dy:.1f} speed={features.ball_court_speed:.1f}m/s "
+                f"zone={features.player_court_zone} → {shot_type.value}"
+            )
             results.append((event, shot_type))
         return results
 
@@ -431,15 +443,19 @@ class ShotClassifier:
             if pk is None:
                 continue
             try:
-                kp_map = pk.keypoints_by_name
+                # pk is a PlayerKeypoints (single player skeleton)
+                kp_map = pk.keypoints_by_name if hasattr(pk, 'keypoints_by_name') else {}
+                if not kp_map or hand_key not in kp_map or "head" not in kp_map:
+                    continue
                 hand_y = kp_map[hand_key].xy[1]
                 head_y = kp_map["head"].xy[1]
-                shoulder_y = kp_map[shoulder_key].xy[1]
                 # In pixel coords, smaller y = higher on screen
                 if hand_y < head_y:
                     above_head_count += 1
-                if hand_y < shoulder_y:
-                    above_shoulder_count += 1
+                if shoulder_key in kp_map:
+                    shoulder_y = kp_map[shoulder_key].xy[1]
+                    if hand_y < shoulder_y:
+                        above_shoulder_count += 1
             except (KeyError, AttributeError, TypeError):
                 continue
 
@@ -490,12 +506,8 @@ class ShotClassifier:
 
     def _apply_rules(self, f: ShotFeatures) -> ShotType:
         """Apply classification rules in priority order; first match wins."""
-        # 1. Smash: hand above head + ball going down + high speed
-        if (
-            f.hand_above_head
-            and f.ball_pixel_dy > 0
-            and f.ball_court_speed > self.SMASH_MIN_SPEED
-        ):
+        # 1. Smash: hand above head + ball going down (or high speed)
+        if f.hand_above_head and (f.ball_pixel_dy > 0 or f.ball_court_speed > self.SMASH_MIN_SPEED):
             return ShotType.SMASH
 
         # 2. Lob: ball going clearly up (large negative pixel dy) + slow
