@@ -5,6 +5,18 @@ from dataclasses import dataclass, field
 import math
 import numpy as np
 
+__all__ = [
+    "ShotType",
+    "ShotEvent",
+    "ShotFeatures",
+    "ImpactDetector",
+    "DIRECTION_CHANGE_THRESHOLD",
+    "PLAYER_DISTANCE_THRESHOLD",
+    "ARM_CONFIRM_WINDOW",
+    "MIN_IMPACT_GAP",
+    "WINDOW_SIZE",
+]
+
 
 class ShotType(Enum):
     SMASH = "Smash"
@@ -199,6 +211,40 @@ class ImpactDetector:
 
         return changes
 
+    def _dominant_hitting_hand(self, player, frame: int) -> str:
+        """
+        Return 'left', 'right', or 'unknown' based on which hand moved
+        faster between frame-1 and frame for the given player.
+        """
+        if frame < 1 or frame >= self.n_frames:
+            return "unknown"
+
+        kp_curr = self.player_keypoints_detections[frame]
+        kp_prev = self.player_keypoints_detections[frame - 1]
+
+        skel_curr = self._match_player_to_keypoints(player, kp_curr)
+        skel_prev = self._match_player_to_keypoints(player, kp_prev)
+
+        if skel_curr is None or skel_prev is None:
+            return "unknown"
+
+        curr_map = skel_curr.keypoints_by_name
+        prev_map = skel_prev.keypoints_by_name
+
+        def _hand_vel(name):
+            if name not in curr_map or name not in prev_map:
+                return 0.0
+            cx, cy = curr_map[name].xy
+            px2, py2 = prev_map[name].xy
+            return math.sqrt((cx - px2) ** 2 + (cy - py2) ** 2)
+
+        left_vel = _hand_vel("left_hand")
+        right_vel = _hand_vel("right_hand")
+
+        if left_vel == 0.0 and right_vel == 0.0:
+            return "unknown"
+        return "left" if left_vel >= right_vel else "right"
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -296,8 +342,8 @@ class ImpactDetector:
             # Player projected position
             player_meters = self._project_to_meters(best_player.feet, kp_det)
 
-            # Hitting hand — placeholder for now (could be refined by classifier)
-            hitting_hand = "unknown"
+            # Hitting hand: identify which hand had higher velocity at the impact
+            hitting_hand = self._dominant_hitting_hand(best_player, change_frame)
 
             event = ShotEvent(
                 frame=change_frame,
