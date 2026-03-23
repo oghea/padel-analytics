@@ -14,7 +14,6 @@ from trackers.players_tracker.players_tracker import Players
 from trackers.ball_tracker.ball_tracker import Ball
 from trackers.keypoints_tracker.keypoints_tracker import Keypoints
 from trackers.tracker import Tracker
-from analytics import ProjectedCourt, DataAnalytics
 
 
 class TrackingRunner:
@@ -44,6 +43,9 @@ class TrackingRunner:
         collect_data: bool = False, 
     ) -> None:
     
+        # Deferred import to avoid circular dependency (analytics -> trackers -> analytics)
+        from analytics import ProjectedCourt, DataAnalytics
+
         self.video_path = video_path
         self.inference_path = inference_path
         self.start = start
