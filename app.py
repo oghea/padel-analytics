@@ -696,7 +696,7 @@ if upload_video or st.session_state["video"] is not None:
                 ],
             )
 
-            st.plotly_chart(anim_court, use_container_width=True)
+            st.plotly_chart(anim_court, width="stretch")
         else:
             st.info("No data available in the selected time window.")
 
@@ -737,10 +737,9 @@ if upload_video or st.session_state["video"] is not None:
             # Stats table with totals
             st.subheader("Shot Distribution")
             if len(shot_df) > 0:
-                pivot = shot_df.pivot_table(
-                    index="player_id", columns="shot_type",
-                    aggfunc="size", fill_value=0, margins=True,
-                    margins_name="Total",
+                pivot = pd.crosstab(
+                    shot_df["player_id"], shot_df["shot_type"],
+                    margins=True, margins_name="Total",
                 )
                 st.dataframe(pivot)
 
@@ -775,6 +774,6 @@ if upload_video or st.session_state["video"] is not None:
                     yaxis=dict(tickmode="linear", tick0=1, dtick=1),
                     height=300,
                 )
-                st.plotly_chart(fig_shots, use_container_width=True)
+                st.plotly_chart(fig_shots, width="stretch")
         else:
             st.info("No shot events detected.")
