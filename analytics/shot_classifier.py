@@ -1,0 +1,316 @@
+"""Shot classification for padel analytics."""
+
+from enum import Enum
+from dataclasses import dataclass, field
+import math
+import numpy as np
+
+
+class ShotType(Enum):
+    SMASH = "Smash"
+    LOB = "Lob"
+    BANDEJA_VIBORA = "Bandeja/Vibora"
+    VOLLEY = "Volley"
+    DRIVE = "Drive"
+    UNKNOWN = "Unknown"
+
+
+@dataclass
+class ShotEvent:
+    frame: int
+    player_id: int
+    ball_position: tuple[float, float]
+    ball_position_proj_meters: tuple[float, float]
+    player_position_proj_meters: tuple[float, float]
+    player_keypoints_window: list
+    ball_positions_window: list
+    ball_meters_window: list
+    hitting_hand: str
+
+
+@dataclass
+class ShotFeatures:
+    hand_above_head: bool
+    hand_above_shoulder: bool
+    ball_pixel_dy: float
+    ball_court_speed: float
+    player_court_zone: str
+
+
+# ---------------------------------------------------------------------------
+# ImpactDetector
+# ---------------------------------------------------------------------------
+
+DIRECTION_CHANGE_THRESHOLD = 0
+PLAYER_DISTANCE_THRESHOLD = 2.0  # metres
+ARM_CONFIRM_WINDOW = 3           # frames either side of the direction change
+MIN_IMPACT_GAP = 5               # minimum frames between two impacts
+WINDOW_SIZE = 5                  # context window for keypoints / ball data
+
+
+class ImpactDetector:
+    """
+    Detects ball-racket impact events from tracking data.
+
+    Parameters
+    ----------
+    ball_detections:
+        Per-frame Ball objects (or None).
+    players_detections:
+        Per-frame Players objects (or None).
+    player_keypoints_detections:
+        Per-frame PlayersKeypoints objects (or None).
+    keypoints_detections:
+        Per-frame court Keypoints objects (or None).
+    projected_court:
+        ProjectedCourt instance used for homography / projection.
+    fps:
+        Video frames per second.
+    frame_height:
+        Video frame height in pixels.
+    """
+
+    def __init__(
+        self,
+        ball_detections,
+        players_detections,
+        player_keypoints_detections,
+        keypoints_detections,
+        projected_court,
+        fps: float,
+        frame_height: int,
+    ):
+        self.ball_detections = ball_detections
+        self.players_detections = players_detections
+        self.player_keypoints_detections = player_keypoints_detections
+        self.keypoints_detections = keypoints_detections
+        self.court = projected_court
+        self.fps = fps
+        self.frame_height = frame_height
+        self.n_frames = len(ball_detections)
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _project_to_meters(self, point, keypoints_detection) -> tuple[float, float]:
+        """Project a pixel point to court-relative metres."""
+        H = self.court.homography_matrix(keypoints_detection)
+        projected = self.court.project_point(point, H)
+        meters = self.court.court_keypoints.shift_point_origin(projected, "meters")
+        return meters
+
+    def _match_player_to_keypoints(self, player, players_keypoints_frame):
+        """
+        Return the PlayerKeypoints from *players_keypoints_frame* whose torso
+        is closest (in pixels) to *player.feet*.
+
+        Returns None if there are no skeletons in the frame.
+        """
+        if players_keypoints_frame is None:
+            return None
+
+        skeletons = players_keypoints_frame.players_keypoints
+        if not skeletons:
+            return None
+
+        best_skeleton = None
+        best_dist = float("inf")
+        px, py = player.feet
+
+        for skeleton in skeletons:
+            kp_by_name = skeleton.keypoints_by_name
+            if "torso" not in kp_by_name:
+                continue
+            torso = kp_by_name["torso"]
+            tx, ty = torso.xy
+            dist = math.sqrt((px - tx) ** 2 + (py - ty) ** 2)
+            if dist < best_dist:
+                best_dist = dist
+                best_skeleton = skeleton
+
+        return best_skeleton
+
+    def _player_hand_velocity(self, player, frame: int) -> float:
+        """
+        Estimate the maximum hand speed (pixels/frame) for *player* at *frame*
+        by comparing its matched skeleton at *frame* with its matched skeleton
+        at *frame - 1*.
+
+        Returns 0.0 when either frame has no usable data.
+        """
+        if frame < 1 or frame >= self.n_frames:
+            return 0.0
+
+        kp_curr = self.player_keypoints_detections[frame]
+        kp_prev = self.player_keypoints_detections[frame - 1]
+
+        skel_curr = self._match_player_to_keypoints(player, kp_curr)
+        skel_prev = self._match_player_to_keypoints(player, kp_prev)
+
+        if skel_curr is None or skel_prev is None:
+            return 0.0
+
+        max_vel = 0.0
+        for hand_name in ("left_hand", "right_hand"):
+            curr_kp_map = skel_curr.keypoints_by_name
+            prev_kp_map = skel_prev.keypoints_by_name
+            if hand_name not in curr_kp_map or hand_name not in prev_kp_map:
+                continue
+            cx, cy = curr_kp_map[hand_name].xy
+            px2, py2 = prev_kp_map[hand_name].xy
+            vel = math.sqrt((cx - px2) ** 2 + (cy - py2) ** 2)
+            if vel > max_vel:
+                max_vel = vel
+
+        return max_vel
+
+    def _ball_direction_changes(self) -> list[int]:
+        """
+        Return the list of frame indices where the ball reverses direction
+        (dot-product of consecutive velocity vectors < DIRECTION_CHANGE_THRESHOLD).
+        Only considers frames where the ball is visible.
+        """
+        changes = []
+        for i in range(2, self.n_frames):
+            b0 = self.ball_detections[i - 2]
+            b1 = self.ball_detections[i - 1]
+            b2 = self.ball_detections[i]
+
+            if b0 is None or b1 is None or b2 is None:
+                continue
+            if getattr(b0, "visibility", 0) == 0:
+                continue
+            if getattr(b1, "visibility", 0) == 0:
+                continue
+            if getattr(b2, "visibility", 0) == 0:
+                continue
+
+            # velocity vectors
+            vx1 = b1.xy[0] - b0.xy[0]
+            vy1 = b1.xy[1] - b0.xy[1]
+            vx2 = b2.xy[0] - b1.xy[0]
+            vy2 = b2.xy[1] - b1.xy[1]
+
+            dot = vx1 * vx2 + vy1 * vy2
+            if dot < DIRECTION_CHANGE_THRESHOLD:
+                # The reversal is centred on frame i-1 (the turning point)
+                changes.append(i - 1)
+
+        return changes
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def detect(self) -> list[ShotEvent]:
+        """
+        Run impact detection and return a list of ShotEvent objects.
+        """
+        direction_changes = self._ball_direction_changes()
+        events: list[ShotEvent] = []
+        last_impact_frame = -MIN_IMPACT_GAP  # allow first detection at frame 0
+
+        for change_frame in direction_changes:
+            # Enforce minimum gap between consecutive impacts
+            if change_frame - last_impact_frame < MIN_IMPACT_GAP:
+                continue
+
+            # Ball must be visible at the change frame
+            ball = self.ball_detections[change_frame]
+            if ball is None or getattr(ball, "visibility", 0) == 0:
+                continue
+
+            # Players at the change frame
+            players_frame = self.players_detections[change_frame]
+            if players_frame is None:
+                continue
+
+            players_list = players_frame.players
+            if not players_list:
+                continue
+
+            # Find the nearest player in metres
+            kp_det = self.keypoints_detections[change_frame]
+            if kp_det is None:
+                continue
+
+            ball_meters = self._project_to_meters(ball.asint(), kp_det)
+            bx_m, by_m = ball_meters
+
+            best_player = None
+            best_dist_m = float("inf")
+
+            for player in players_list:
+                player_meters = self._project_to_meters(player.feet, kp_det)
+                px_m, py_m = player_meters
+                dist_m = math.sqrt((bx_m - px_m) ** 2 + (by_m - py_m) ** 2)
+                if dist_m < best_dist_m:
+                    best_dist_m = dist_m
+                    best_player = player
+
+            if best_player is None or best_dist_m >= PLAYER_DISTANCE_THRESHOLD:
+                continue
+
+            # Confirm arm motion of the nearest player within ±ARM_CONFIRM_WINDOW
+            arm_confirmed = False
+            for f in range(
+                max(1, change_frame - ARM_CONFIRM_WINDOW),
+                min(self.n_frames, change_frame + ARM_CONFIRM_WINDOW + 1),
+            ):
+                hand_vel = self._player_hand_velocity(best_player, f)
+                if hand_vel > 0:
+                    arm_confirmed = True
+                    break
+
+            if not arm_confirmed:
+                continue
+
+            # Build context windows
+            w_start = max(0, change_frame - WINDOW_SIZE)
+            w_end = min(self.n_frames, change_frame + WINDOW_SIZE + 1)
+
+            player_keypoints_window = [
+                self.player_keypoints_detections[f]
+                for f in range(w_start, w_end)
+            ]
+            ball_positions_window = [
+                self.ball_detections[f]
+                for f in range(w_start, w_end)
+            ]
+
+            # Project ball positions to metres
+            ball_meters_window = []
+            for f in range(w_start, w_end):
+                b = self.ball_detections[f]
+                kp = self.keypoints_detections[f]
+                if b is None or kp is None or getattr(b, "visibility", 0) == 0:
+                    ball_meters_window.append(None)
+                else:
+                    try:
+                        bm = self._project_to_meters(b.asint(), kp)
+                        ball_meters_window.append(bm)
+                    except Exception:
+                        ball_meters_window.append(None)
+
+            # Player projected position
+            player_meters = self._project_to_meters(best_player.feet, kp_det)
+
+            # Hitting hand — placeholder for now (could be refined by classifier)
+            hitting_hand = "unknown"
+
+            event = ShotEvent(
+                frame=change_frame,
+                player_id=best_player.id,
+                ball_position=ball.xy,
+                ball_position_proj_meters=ball_meters,
+                player_position_proj_meters=player_meters,
+                player_keypoints_window=player_keypoints_window,
+                ball_positions_window=ball_positions_window,
+                ball_meters_window=ball_meters_window,
+                hitting_hand=hitting_hand,
+            )
+            events.append(event)
+            last_impact_frame = change_frame
+
+        return events
