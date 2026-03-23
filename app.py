@@ -699,3 +699,82 @@ if upload_video or st.session_state["video"] is not None:
             st.plotly_chart(anim_court, use_container_width=True)
         else:
             st.info("No data available in the selected time window.")
+
+        # Shot Classification
+        if st.session_state.get("runner") and st.session_state["runner"].shot_events:
+            st.header("Shot Classification")
+
+            shot_events = st.session_state["runner"].shot_events
+            video_fps = st.session_state["video_info"].fps
+
+            def _compute_shot_speed_kmh(event, fps):
+                bm = event.ball_meters_window
+                mid = len(bm) // 2
+                if mid + 2 < len(bm) and bm[mid] and bm[mid + 2]:
+                    dx = bm[mid+2][0] - bm[mid][0]
+                    dy = bm[mid+2][1] - bm[mid][1]
+                    dist = (dx**2 + dy**2) ** 0.5
+                    dt = 2.0 / fps
+                    return (dist / dt) * 3.6 if dt > 0 else 0.0
+                return 0.0
+
+            shot_data = []
+            for event, shot_type in shot_events:
+                shot_data.append({
+                    "frame": event.frame,
+                    "time": event.frame / video_fps,
+                    "player_id": event.player_id,
+                    "shot_type": shot_type.value,
+                    "ball_speed_kmh": _compute_shot_speed_kmh(event, video_fps),
+                    "player_x": event.player_position_proj_meters[0],
+                    "player_y": event.player_position_proj_meters[1],
+                    "player_court_zone": "net" if abs(event.player_position_proj_meters[1]) < 5.0 else "baseline",
+                })
+
+            shot_df = pd.DataFrame(shot_data)
+            st.session_state["shot_events_df"] = shot_df
+
+            # Stats table with totals
+            st.subheader("Shot Distribution")
+            if len(shot_df) > 0:
+                pivot = shot_df.pivot_table(
+                    index="player_id", columns="shot_type",
+                    aggfunc="size", fill_value=0, margins=True,
+                    margins_name="Total",
+                )
+                st.dataframe(pivot)
+
+            # Timeline chart
+            st.subheader("Shot Timeline")
+            if len(shot_df) > 0:
+                color_map = {
+                    "Smash": "red", "Lob": "green", "Bandeja/Vibora": "orange",
+                    "Volley": "blue", "Drive": "yellow", "Unknown": "gray",
+                }
+                fig_shots = go.Figure()
+                for shot_type_name, color in color_map.items():
+                    df_type = shot_df[shot_df["shot_type"] == shot_type_name]
+                    if len(df_type) > 0:
+                        fig_shots.add_trace(
+                            go.Scatter(
+                                x=df_type["time"],
+                                y=df_type["player_id"],
+                                mode="markers",
+                                name=shot_type_name,
+                                marker=dict(
+                                    color=color,
+                                    size=df_type["ball_speed_kmh"].clip(5, 30),
+                                ),
+                                text=df_type["shot_type"],
+                                hovertemplate="Player %{y}<br>Time: %{x:.1f}s<br>%{text}<extra></extra>",
+                            )
+                        )
+                fig_shots.update_layout(
+                    xaxis_title="Time (s)",
+                    yaxis_title="Player ID",
+                    yaxis=dict(tickmode="linear", tick0=1, dtick=1),
+                    height=300,
+                )
+                st.plotly_chart(fig_shots, use_container_width=True)
+        else:
+            st.info("No shot events detected.")
