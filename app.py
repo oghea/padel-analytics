@@ -545,69 +545,155 @@ if upload_video or st.session_state["video"] is not None:
         st.plotly_chart(padel_court)
 
 
-        def plotly_fig2array(fig):
-            """
-            Convert a plotly figure to numpy array
-            """
-            import io
-            from PIL import Image
-            print("HERE3")
-            fig_bytes = fig.to_image(format="png")
-            print("HERE4")
-            buf = io.BytesIO(fig_bytes)
-            img = Image.open(buf)
-            return np.asarray(img)
+        # ── Court Position Animation (Plotly native) ──────────────
+        st.subheader("Court Position Animation")
 
-        def court_frames(player_choice, velocity_type):
+        anim_col1, anim_col2 = st.columns((1, 1))
+        with anim_col1:
+            anim_player = st.radio(
+                "Animation Player: ",
+                options=[1, 2, 3, 4],
+                key="anim_player",
+            )
+        with anim_col2:
+            max_time = st.session_state["df"]["time"].max()
+            max_window = min(30.0, max_time)
+            anim_time_window = st.slider(
+                "Animation Time Window (s)",
+                0.0,
+                max_time,
+                (0.0, max_window),
+                key="anim_time_window",
+            )
 
-            padel_court = padel_court_2d()
+        # Compute min/max velocity from the animation player's data
+        anim_min_v = st.session_state["df"][
+            f"player{anim_player}_V{velocity_type}4"
+        ].abs().min()
+        anim_max_v = st.session_state["df"][
+            f"player{anim_player}_V{velocity_type}4"
+        ].abs().max()
 
-            for t in st.session_state["df"]["time"]:
+        df_anim = st.session_state["df"].query(
+            "@anim_time_window[0] <= time <= @anim_time_window[1]"
+        ).copy()
 
-                print("HERE1")
+        if len(df_anim) > 0:
+            # Use video fps for sampling
+            vid_fps = st.session_state["video_info"].fps
+            # Sample every N rows to keep animation smooth (target ~2 fps animation)
+            sample_step = max(1, int(vid_fps / 2))
+            df_anim_sampled = df_anim.iloc[::sample_step].reset_index(drop=True)
 
-                x_values = st.session_state["df"].query(
-                    "time <= @t"
-                )[f"player{player_choice}_x"]
-
-                y_values = st.session_state["df"].query(
-                    "time <= @t"
-                )[f"player{player_choice}_y"] * -1
-
-                v_values = st.session_state["df"].query(
-                    "time <= @t"
-                )[f"player{player_choice}_V{velocity_type}4"].abs() * 3.6
-
-                padel_court.add_trace(
-                    go.Scatter(
-                                x=x_values,
-                                y=y_values,
+            # Build animation frames
+            anim_frames = []
+            for i in range(1, len(df_anim_sampled) + 1):
+                subset = df_anim_sampled.iloc[:i]
+                v_vals = subset[f"player{anim_player}_V{velocity_type}4"].abs() * 3.6
+                anim_frames.append(
+                    go.Frame(
+                        data=[
+                            go.Scatter(
+                                x=subset[f"player{anim_player}_x"],
+                                y=subset[f"player{anim_player}_y"] * -1,
                                 mode="markers",
-                                name=f"Player {player_choice}",
-                                text=v_values,
+                                name=f"Player {anim_player}",
+                                text=v_vals,
                                 marker=dict(
-                                    color=v_values,
+                                    color=v_vals,
                                     size=12,
                                     showscale=True,
                                     colorscale="jet",
-                                    cmin=min_value * 3.6,
-                                    cmax=max_value * 3.6,
-                                )
+                                    cmin=anim_min_v * 3.6,
+                                    cmax=anim_max_v * 3.6,
+                                ),
                             )
+                        ],
+                        name=f"frame_{i}",
+                    )
                 )
 
-                print("HERE2")
+            # Initial data (first point)
+            first_row = df_anim_sampled.iloc[:1]
+            first_v = first_row[f"player{anim_player}_V{velocity_type}4"].abs() * 3.6
 
-                yield plotly_fig2array(padel_court)
+            anim_court = padel_court_2d()
+            anim_court.add_trace(
+                go.Scatter(
+                    x=first_row[f"player{anim_player}_x"],
+                    y=first_row[f"player{anim_player}_y"] * -1,
+                    mode="markers",
+                    name=f"Player {anim_player}",
+                    text=first_v,
+                    marker=dict(
+                        color=first_v,
+                        size=12,
+                        showscale=True,
+                        colorscale="jet",
+                        cmin=anim_min_v * 3.6,
+                        cmax=anim_max_v * 3.6,
+                    ),
+                )
+            )
 
-        # for frame in court_frames(player_choice, velocity_type):
-        #     print(type(frame))
-        #    break
+            anim_court.frames = anim_frames
 
-        # save_video(
-        #     court_frames(player_choice, velocity_type),
-        #   "positions.mp4",
-        #     fps=st.session_state["runner"].video_info.fps,
-        #    w=st.session_state["runner"].video_info.width,
-        #    h=st.session_state["runner"].video_info.height,
-        #)
+            # Add play/pause buttons and slider
+            slider_steps = [
+                dict(
+                    args=[[f"frame_{i+1}"], dict(frame=dict(duration=100, redraw=True), mode="immediate")],
+                    label=f"{df_anim_sampled.iloc[i]['time']:.1f}s",
+                    method="animate",
+                )
+                for i in range(len(df_anim_sampled))
+            ]
+
+            anim_court.update_layout(
+                updatemenus=[
+                    dict(
+                        type="buttons",
+                        showactive=False,
+                        x=0.1,
+                        y=-0.15,
+                        buttons=[
+                            dict(
+                                label="Play",
+                                method="animate",
+                                args=[
+                                    None,
+                                    dict(
+                                        frame=dict(duration=100, redraw=True),
+                                        fromcurrent=True,
+                                        transition=dict(duration=0),
+                                    ),
+                                ],
+                            ),
+                            dict(
+                                label="Pause",
+                                method="animate",
+                                args=[
+                                    [None],
+                                    dict(
+                                        frame=dict(duration=0, redraw=False),
+                                        mode="immediate",
+                                        transition=dict(duration=0),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    )
+                ],
+                sliders=[
+                    dict(
+                        active=0,
+                        steps=slider_steps,
+                        x=0.1,
+                        len=0.8,
+                        currentvalue=dict(prefix="Time: "),
+                    )
+                ],
+            )
+
+            st.plotly_chart(anim_court, use_container_width=True)
+        else:
+            st.info("No data available in the selected time window.")
