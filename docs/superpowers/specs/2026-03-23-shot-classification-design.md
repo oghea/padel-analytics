@@ -21,10 +21,19 @@ Detect when each player hits the ball and classify the shot type (Smash, Lob, Ba
 ## Available Data
 
 From existing trackers, per frame:
-- **Player positions** — bounding boxes + projected court positions (x, y in meters)
-- **Player pose keypoints** — 13 joints: `left_foot`, `right_foot`, `torso`, `right_shoulder`, `left_shoulder`, `head`, `neck`, `left_hand`, `right_hand`, `right_knee`, `left_knee`, `right_elbow`, `left_elbow` (pixel coordinates)
-- **Ball position** — `xy` pixel coordinates, `visibility` flag, projected court position
+- **Player positions** — bounding boxes + `.projection` (pixel coords on mini-court canvas). To get meters, must call `projected_court.court_keypoints.shift_point_origin(projection, "meters")`
+- **Player pose keypoints** — 13 joints: `left_foot`, `right_foot`, `torso`, `right_shoulder`, `left_shoulder`, `head`, `neck`, `left_hand`, `right_hand`, `right_knee`, `left_knee`, `right_elbow`, `left_elbow` (pixel coordinates in video frame). **Note:** Keypoints are returned per-skeleton without player IDs — must be matched to players by proximity (see Player-Keypoints Association below)
+- **Ball position** — `xy` pixel coordinates in video frame, `visibility` flag (0 or 1), `.projection` (pixel coords on mini-court). Same meter conversion needed via `shift_point_origin()`
 - **Court keypoints** — 12 keypoints for homography transformation
+
+### Player-Keypoints Association
+
+The `PlayerTracker` produces `Players` with tracked IDs (ByteTrack), while `PlayerKeypointsTracker` produces `PlayersKeypoints` — unordered skeletons without player IDs. To associate them:
+
+- For each frame, compute the torso position of each skeleton and the center-bottom (feet) of each player bounding box
+- Match skeletons to players by minimum Euclidean distance between torso and bounding box center-bottom
+- Use Hungarian algorithm or greedy nearest-neighbor matching (greedy is sufficient for 4 players)
+- Cache the association per frame in the `ShotEvent.player_keypoints_window`
 
 ## Pass 1: Impact Event Detection
 
@@ -34,7 +43,7 @@ From existing trackers, per frame:
 - Compute ball velocity direction per frame: `v_dir = (ball[f].xy - ball[f-1].xy)`
 - Detect direction change >90 degrees between consecutive velocity vectors using dot product: `v_dir[f] . v_dir[f-1] < 0`
 - Filter out floor bounces: require a player to be within a distance threshold of the ball position at the impact frame
-- Distance threshold: use projected court coordinates (meters) — player feet position within 2.0m of ball position
+- Distance threshold: compute player and ball positions in meters by projecting through homography then calling `shift_point_origin(point, "meters")`. Player feet within 2.0m of ball position. **Note:** `ImpactDetector` must compute these projections independently since `.projection` attributes are only set during `draw_and_collect_data()`, which runs after impact detection.
 
 **Arm motion confirmation:**
 - For each player, compute hand velocity per frame: `hand_vel = hand[f].xy - hand[f-1].xy`
@@ -80,30 +89,30 @@ For each `ShotEvent`, extract features from the 10-frame window (5 before, 5 aft
 class ShotFeatures:
     hand_above_head: bool        # hitting hand Y < head Y for 3+ frames in window
     hand_above_shoulder: bool    # hitting hand Y < shoulder Y for 3+ frames in window
-    ball_trajectory_angle: float # angle of ball path after impact (degrees, 0=flat, +90=up, -90=down)
-    ball_speed: float            # ball speed at impact (m/s, from projected positions)
+    ball_pixel_dy: float         # ball Y displacement in pixels after impact (negative = ball going UP in frame)
+    ball_court_speed: float      # ball speed on 2D court plane (m/s, approximate for airborne balls)
     player_court_zone: str       # "net" (front half) or "baseline" (back half)
 ```
 
 **Feature extraction details:**
 - `hand_above_head`: Compare hitting hand Y coordinate with head Y coordinate across the window. In image coordinates, "above" means lower Y value. Count frames where `hand_y < head_y` — if 3+ frames, hand was above head.
 - `hand_above_shoulder`: Same logic with shoulder Y of the hitting arm side.
-- `ball_trajectory_angle`: Take ball positions in 5 frames after impact (projected to court meters). Compute the angle of the velocity vector: `atan2(dy, dx)` where dy is vertical court movement. Positive = moving toward opponent's side, the sign of the vertical component indicates up/down intent. Since we don't have 3D ball position, we approximate: if the ball's apparent size grows (pixel distance between frames decreases) after going up, it's arcing — but for simplicity, we use the court Y displacement rate. A lob travels slowly in court Y initially; a smash covers court Y distance fast with a steep angle.
-- `ball_speed`: Euclidean distance between projected ball positions at impact frame and impact+2, divided by time.
-- `player_court_zone`: Player projected Y position. Net zone = front half of court (|y| < 5m from net, i.e., |player_y| < 5.0). Baseline = back half (|player_y| >= 5.0).
+- `ball_pixel_dy`: Use **pixel-space** ball Y-displacement as a proxy for vertical arc. From a fixed camera, a ball rising in 3D moves upward in the frame (Y decreases). Compute: `ball[f+3].xy[1] - ball[f].xy[1]` averaged over 3 frames after impact. Negative = ball going up (lob), positive = ball going down (smash). **Known limitation:** This is a 2D proxy for 3D movement. It works well from fixed elevated cameras typical in padel, but accuracy degrades with extreme camera angles. Not used for volley/drive classification.
+- `ball_court_speed`: Euclidean distance between projected ball positions (converted to meters via `shift_point_origin()`) at impact frame and impact+2, divided by time. **Note:** This is the 2D court-plane speed. For airborne balls (smash, lob), the actual 3D speed is higher. Acceptable for relative comparisons (smash faster than lob).
+- `player_court_zone`: Player projected Y position in meters (via `shift_point_origin()`). Net zone = front half of court (`|player_y| < 5.0m`). Baseline = back half (`|player_y| >= 5.0m`).
 
 ### Classification Rules
 
-Applied in order — first match wins:
+Applied in order — first match wins. Rules primarily use arm position (reliable from pose data) with ball signals as secondary confirmation:
 
-1. **Smash**: `hand_above_head == True` AND `ball_trajectory_angle < -30` (steep downward) AND `ball_speed > 15 m/s`
-2. **Lob**: `ball_trajectory_angle > 30` (steep upward) AND `ball_speed < 15 m/s`
-3. **Bandeja/Vibora**: `hand_above_shoulder == True` AND `ball_trajectory_angle` between -30 and 30 (flat to slightly downward)
-4. **Volley**: `player_court_zone == "net"` AND `hand_above_shoulder == False` AND `ball_trajectory_angle` between -30 and 30
-5. **Drive**: `player_court_zone == "baseline"` AND `hand_above_shoulder == False` AND `ball_speed > 10 m/s`
+1. **Smash**: `hand_above_head == True` AND `ball_pixel_dy > 0` (ball going down in frame) AND `ball_court_speed > 12 m/s`
+2. **Lob**: `ball_pixel_dy < -PIXEL_DY_THRESHOLD` (ball going up significantly in frame) AND `ball_court_speed < 12 m/s`
+3. **Bandeja/Vibora**: `hand_above_shoulder == True` AND not classified as Smash (hand above head but ball not steep down, or lower speed)
+4. **Volley**: `player_court_zone == "net"` AND `hand_above_shoulder == False`
+5. **Drive**: `player_court_zone == "baseline"` AND `hand_above_shoulder == False` AND `ball_court_speed > 8 m/s`
 6. **Unknown**: fallback
 
-**Note on thresholds:** The angle and speed thresholds (30 degrees, 15 m/s, 10 m/s, etc.) are initial values that will likely need tuning based on real video data. They should be defined as constants in a config section for easy adjustment.
+**Note on thresholds:** `PIXEL_DY_THRESHOLD`, speed thresholds (12 m/s, 8 m/s), and frame counts are initial values that need tuning on real video data. They should be defined as class constants on `ShotClassifier` for easy adjustment. The pixel threshold depends on video resolution — normalize by frame height (e.g., `PIXEL_DY_THRESHOLD = frame_height * 0.02`).
 
 ## Dashboard Integration
 
@@ -158,7 +167,15 @@ class ImpactDetector:
 
     def __init__(self, ball_detections, players_detections,
                  player_keypoints_detections, keypoints_detections,
-                 projected_court, fps): ...
+                 projected_court, fps, frame_height): ...
+
+    def _project_to_meters(self, point, keypoints_detection) -> tuple[float, float]:
+        """Compute homography and project a point to court meters independently."""
+        ...
+
+    def _match_player_to_keypoints(self, player, player_keypoints_list) -> PlayerKeypoints:
+        """Match a Player to its skeleton by torso-to-feet proximity."""
+        ...
 
     def detect(self) -> list[ShotEvent]: ...
 
@@ -168,7 +185,7 @@ class ShotClassifier:
     SMASH_MIN_SPEED = 15.0  # m/s
     LOB_MAX_SPEED = 15.0  # m/s
     DRIVE_MIN_SPEED = 10.0  # m/s
-    STEEP_ANGLE = 30.0  # degrees
+    PIXEL_DY_RATIO = 0.02  # ball_pixel_dy threshold as fraction of frame height
     NET_ZONE_THRESHOLD = 5.0  # meters from center
 
     def classify(self, events: list[ShotEvent]) -> list[tuple[ShotEvent, ShotType]]: ...
@@ -177,9 +194,9 @@ class ShotClassifier:
 
 ### Modified files
 
-- `trackers/runner.py` — After all trackers run and before `draw_and_collect_data()`, run `ImpactDetector.detect()` then `ShotClassifier.classify()`. Pass classified shots to `draw_and_collect_data()` for video annotation.
+- `trackers/runner.py` — After all trackers run and before `draw_and_collect_data()`, run `ImpactDetector.detect()` then `ShotClassifier.classify()`. `ImpactDetector` computes its own projections via `projected_court.homography_matrix()` and `projected_court.project_point()` + `shift_point_origin()` since `.projection` attributes are only set during `draw_and_collect_data()`. Pass classified shots to `draw_and_collect_data()` for video annotation.
 - `analytics/projected_court.py` — Add shot label drawing method `draw_shot_label(frame, player_position, shot_type, alpha)`
-- `app.py` — Add shot classification stats table, timeline chart, and shot events DataFrame to session state
+- `app.py` — Add shot classification stats table, timeline chart, and shot events DataFrame to session state. Note: player keypoints tracker is stored as `st.session_state["player_keypoints_tracker"]` (singular "player").
 
 ## Error Handling
 
