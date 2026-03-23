@@ -260,7 +260,62 @@ class KeypointsTracker(Tracker):
             predictions.append(Keypoints(keypoints))
 
         return predictions
-            
+
+    def detect_single_frame(self, frame: np.ndarray) -> tuple[list[list[float]], float]:
+        """
+        Detect court keypoints on a single frame and return confidence.
+
+        Returns:
+            (keypoints_list, avg_confidence) where keypoints_list is a list of
+            12 [x, y] pairs ordered by court keypoint ID (matching SELECTED_KEYPOINTS format),
+            and avg_confidence is the mean per-keypoint confidence score.
+        """
+        if self.model_type != "yolo":
+            raise ValueError("detect_single_frame only supports YOLO model type")
+
+        points_mapper = {
+            0: 10, 1: 11, 2: 1, 3: 0, 4: 7,
+            5: 9, 6: 8, 7: 5, 8: 6, 9: 2, 10: 4, 11: 3,
+        }
+
+        h_frame, w_frame = frame.shape[:2]
+        ratio_x = w_frame / self.TRAIN_IMAGE_SIZE
+        ratio_y = h_frame / self.TRAIN_IMAGE_SIZE
+
+        processed = self.processor(frame)
+
+        results = self.model.predict(
+            [processed],
+            conf=self.CONF,
+            iou=self.IOU,
+            imgsz=self.TRAIN_IMAGE_SIZE,
+            device=self.DEVICE,
+            max_det=self.NUMBER_KEYPOINTS,
+        )
+
+        result = results[0]
+
+        # Extract confidence
+        if result.keypoints.conf is not None:
+            avg_confidence = float(result.keypoints.conf.squeeze(0).mean())
+        else:
+            avg_confidence = float(result.boxes.conf.mean())
+
+        # Extract keypoints and reorder by court ID
+        xy = result.keypoints.xy.squeeze(0)
+        keypoints_by_id = {}
+        for i, kp in enumerate(xy):
+            court_id = points_mapper[i]
+            keypoints_by_id[court_id] = [
+                float(kp[0].item()) * ratio_x,
+                float(kp[1].item()) * ratio_y,
+            ]
+
+        # Return as ordered list [id 0, id 1, ..., id 11]
+        keypoints_list = [keypoints_by_id[i] for i in range(self.NUMBER_KEYPOINTS)]
+
+        return keypoints_list, avg_confidence
+
     def predict_frames(self, frame_generator: Iterable[np.ndarray], **kwargs) -> list[Keypoints]:
         
         if self.fixed_keypoints_detection is not None:

@@ -51,3 +51,6 @@ KEYPOINTS_TRACKER_MODEL_TYPE = "yolo"
 KEYPOINTS_TRACKER_LOAD_PATH = None
 KEYPOINTS_TRACKER_SAVE_PATH = None # "./cache/keypoints_detections.json"
 
+# Auto court detection confidence threshold
+AUTO_DETECT_CONFIDENCE_THRESHOLD = 0.7
+
